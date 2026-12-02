@@ -35,7 +35,10 @@
 //     (LST composites, predictor bands, downscaled LST).
 //
 // CITATION:
-//   Manuscript submitted for publication / under review
+//   Zaki, A. (2026). Downscaling Landsat LST to 10 m in Google Earth Engine: assessing SAR contribution and reducing spatial artifacts using Sentinel-1 and Sentinel-2 in Warsaw. Advances in Space Research, 78(5), 4183-4200. https://doi.org/10.1016/j.asr.2026.07.004
+//   Code version 3.0.0 (2026-12-02): corrected dry-day filter (previous-day
+//   precipitation), empty-scene filter, frozen sample and frozen residual.
+//   The values in the published paper come from v2.0.0 and differ from v3.0.0.
 //
 // HOW TO ADAPT FOR YOUR STUDY AREA:
 //   1. Replace 'aoi' rectangle with your area coordinates
@@ -52,7 +55,11 @@
 //
 // REQUIRED ASSETS (for Warsaw case study):
 //   - projects/ee-abdurrahmanzaki20/assets/warsaw         (boundary)
-//   - projects/ee-abdurrahmanzaki20/assets/waw_precipitation
+//   - projects/ee-abdurrahmanzaki20/assets/waw_precipitation  (daily precipitation,
+//     Warszawa-Okecie synoptic station, 00-24 UTC; public, read-only)
+//     Source of data: Institute of Meteorology and Water Management - National
+//     Research Institute (IMGW-PIB), https://danepubliczne.imgw.pl. The IMGW-PIB
+//     data were processed (6-hour totals summed to daily totals).
 //
 // =============================================================================
 
@@ -133,6 +140,11 @@ var CLOUD_BUFFER_M  = 0;     // Buffer (meters) around cloud pixels.
                               // 0 = no buffer (used for Warsaw).
                               // Try 100-300 for sensitivity analysis.
                               // Note: may increase data gaps in cloudy regions.
+var MIN_CLEAR_PIXELS_AOI = 1; // ADDED (2026-12-02): Landsat scenes with fewer clear
+                              // 30 m pixels inside the AOI (after cloud masking)
+                              // are dropped. 1 = drop only scenes with NO clear
+                              // pixels (these crash the NDVI-percentile emissivity
+                              // step and add nothing to the composite).
 
 // --- Compositing ---
 var USE_MEDIAN = false; // true = median composite; false = mean composite
@@ -171,6 +183,56 @@ var ABLATION_OPTICAL_ONLY = false;
 // --- Sampling ---
 var NUM_PIXELS = 40000;  // Total pixels sampled for training+testing
 var SEED       = 0;      // Random seed for reproducibility
+
+// --- Frozen training sample (ADDED 2026-12-02) ---
+// Earth Engine does not guarantee a fixed row order or row IDs for the output
+// of image.sample(). The 70/30 split (randomColumn) and the RF bagging both
+// depend on them, so the same code could return different test metrics
+// (2021 test RMSE 1.62 vs 2.09 in repeated runs). The fix: draw each year's
+// sample once, give every pixel a key from its projected coordinates, store
+// the split column, and save the table as an asset. Later runs read the
+// asset, so the split, the row order and the model are fixed.
+//   'EXPORT' = draw the sample and create one Export.table.toAsset task per
+//              year (run the tasks in the Tasks tab; metrics are still printed
+//              from the live sample in this run)
+//   'FROZEN' = read the saved sample assets (use for all reported results)
+//   'LIVE'   = draw the sample in this run without saving it (not reproducible)
+var SAMPLE_MODE = 'FROZEN';
+var SAMPLE_ASSET_ROOT = 'projects/ee-abdurrahmanzaki20/assets/';
+function sampleAssetId(year) {
+  return SAMPLE_ASSET_ROOT + 'lst_sample_' + INDEX_STRATEGY + '_' +
+    COARSE_SCALE + 'm_' + year;
+}
+
+// --- Frozen residual layer (ADDED 2026-12-02) ---
+// Two identical exports of the 2021 10 m map differed in 1% of pixels, all in
+// two square blocks with a frame pattern (tile edges). The 300 m residual
+// (coarse LST minus coarse prediction) is bilinearly resampled to 10 m, so a
+// tile-dependent residual shows up as frames. The fix: export the 300 m
+// residual once per year as an image asset (on the fixed 300 m grid of
+// PROJ_CRS) and build the 10 m map from the saved layer.
+//   'EXPORT' = create one Export.image.toAsset task per year (run them in the
+//              Tasks tab), then switch to 'FROZEN'
+//   'FROZEN' = read the saved residual assets (use for all published maps)
+//   'LIVE'   = compute the residual in each request (not reproducible)
+var RESIDUAL_MODE = 'FROZEN';
+//   'EXPORT_FROM_SAMPLE' = like 'EXPORT', but builds the residual from the frozen
+//              sample points (needs SAMPLE_MODE = 'FROZEN'; uses far less memory)
+var RESIDUAL_CHECK_YEAR = null; // e.g. 2024: print sample-built vs saved residual difference
+var RESIDUAL_SHARD_SIZE = 32; // tile size (pixels) of the residual export; lower if "out of memory"
+// Saved 300 m predictor stack. Needed only when the residual export runs out of
+// memory (2025: the most Sentinel-1 scenes). 'EXPORT' = save the stack for YEARS;
+// 'FROZEN' = read it for the years in COARSE_COV_FROZEN_YEARS; 'LIVE' = never use it.
+var COARSE_COV_MODE = 'LIVE';
+var COARSE_COV_FROZEN_YEARS = [2025];
+function coarseCovAssetId(year) {
+  return SAMPLE_ASSET_ROOT + 'lst_coarsecov_' + INDEX_STRATEGY + '_' + COARSE_SCALE + 'm_' +
+    (ABLATION_OPTICAL_ONLY ? 'OpticalOnly' : 'Full') + '_' + year;
+}
+function residualAssetId(year) {
+  return SAMPLE_ASSET_ROOT + 'lst_residual_' + ALGORITHM + '_' + INDEX_STRATEGY + '_' +
+    COARSE_SCALE + 'm_' + (ABLATION_OPTICAL_ONLY ? 'OpticalOnly' : 'Full') + '_' + year;
+}
 
 // --- Downscaling resolution ---
 var COARSE_SCALE = 300; // Coarse training resolution (m)
@@ -228,6 +290,8 @@ var CART_MIN_LEAF_POPULATION = 10;    // Min samples in a leaf node
 
 var GRID_SEARCH_ENABLED = false;
 var GRID_SEARCH_YEAR = 2025; // Which year to use for grid search
+var GRID_PRINT_EACH = true;  // ADDED 2026-12-02: print each combination separately
+                             // (false = one sorted table + charts; may exceed memory for RF)
 
 // --- GBT grid ---
 // Key parameters: numberOfTrees (model complexity) × shrinkage (learning rate)
@@ -265,6 +329,23 @@ var PRINT_SCENE_INFO           = false;   // Print scene count, dates, and times
 var SHOW_TRAIN_TEST_POINTS     = false;  // Add train and test samples as layers
 var PRINT_IMPORTANCE           = false;  // Variable importance (GBT, RF, CART only)
 var PRINT_MODEL_STATS          = true;  // Model performance statistics
+var PRINT_REPEATED_SPLITS      = false;  // ADDED 2026-12-02: mean and SD of test
+                                        // metrics over N_SPLITS random 70/30 splits
+var N_SPLITS                   = 10;    // split seeds 0 .. N_SPLITS-1 (independent of the stored main split)
+var EXPORT_SPLITS_TO_DRIVE     = false; // CSV of per-split metrics (batch task)
+
+// --- Self-test (ADDED 2026-12-02) ---
+// true = run automatic checks and print PASS or FAIL in the Console.
+//   [A] Dry-day rule on a five-day synthetic record. Works for any study
+//       area. FAIL means the filter does not use the previous day.
+//   [B] Warsaw settings only: Landsat dates and scene counts per sensor and
+//       year (expected values of code v3.0.0). Needs read access to
+//       LOCAL_PRECIP_ASSET.
+//   [C] Warsaw settings only: sample size and test RMSE per year (expected
+//       values of code v3.0.0, frozen samples). Runs only with the
+//       published settings; otherwise it prints SKIPPED.
+// The checks do not change any result. They only add Console lines.
+var SELF_TEST = true;
 
 // --- Export toggles ---
 var EXPORT_STD_LST_TO_DRIVE    = false;  // Export standard (Collection 2) LST
@@ -308,11 +389,16 @@ if (USE_LOCAL_PRECIP) {
     });
   });
 } else {
-  // ERA5-Land hourly total precipitation (global).
-  // Aggregated to daily sum over the AOI.
+  // ERA5-Land hourly total precipitation (global), daily total over the AOI.
   // Note: ERA5 precipitation is in meters; convert to mm (* 1000).
+  // FIX (2026-12-02): in ERA5-Land, 'total_precipitation' is accumulated
+  // from 00 UTC, and the image at 00 UTC of day d+1 holds the total of day d
+  // (00-24 UTC). The archived version summed the 24 accumulated values of
+  // day d, which overstated daily precipitation several-fold (for example
+  // 1.7 mm instead of 0.4 mm, AOI mean over Warsaw on 10 July 2024). The Warsaw
+  // results used local station data (USE_LOCAL_PRECIP = true), not this path.
   var era5 = ee.ImageCollection('ECMWF/ERA5_LAND/HOURLY')
-    .filterDate(startDate, endDate)
+    .filterDate(startDate, endDate.advance(1, 'day'))
     .filterBounds(aoi)
     .select('total_precipitation');
 
@@ -322,7 +408,9 @@ if (USE_LOCAL_PRECIP) {
   precipCol = ee.FeatureCollection(dayList.map(function(offset) {
     var d = startDate.advance(offset, 'day');
     var dEnd = d.advance(1, 'day');
-    var dailySum = era5.filterDate(d, dEnd).reduce(ee.Reducer.sum());
+    // Daily total of day d = accumulated value at 00 UTC of day d+1
+    var dailySum = era5.filterDate(dEnd, dEnd.advance(1, 'hour'))
+      .reduce(ee.Reducer.sum());
     var meanPrecip = dailySum.reduceRegion({
       reducer: ee.Reducer.mean(),
       geometry: aoi,
@@ -344,9 +432,13 @@ if (USE_LOCAL_PRECIP) {
 // Add previous-day precipitation using a temporal join
 function addPrevPrecip(collection) {
   var sorted = collection.sort('system:time_start');
+  // FIX (2026-12-02): each record is moved one day FORWARD, so that day d is
+  // joined with the precipitation of day d-1 (its previous day). The archived
+  // version used advance(-1, 'day'), which joined day d with day d+1 (the NEXT
+  // day), contrary to the dry-day rule described in the paper.
   var previous = sorted.map(function(el) {
     var originalDate = ee.Date(el.get('system:time_start'));
-    var shiftedDate = originalDate.advance(-1, 'day');
+    var shiftedDate = originalDate.advance(1, 'day');
     return el.set('system:time_start', shiftedDate.millis());
   });
   var join = ee.Join.saveFirst('prev');
@@ -354,6 +446,10 @@ function addPrevPrecip(collection) {
     leftField: 'system:time_start',
     rightField: 'system:time_start'
   });
+  // Note (2026-12-02): ee.Join.saveFirst() keeps only days that have a
+  // match. A day whose previous day is missing from the precipitation record
+  // is therefore dropped here and can never count as a dry day. The value 0
+  // in the line below is never used (checked with SELF-TEST [A]).
   var joined = join.apply(sorted, previous, filter);
   return joined.map(function(el) {
     var prevEl = ee.Feature(el.get('prev'));
@@ -362,13 +458,39 @@ function addPrevPrecip(collection) {
   });
 }
 
-var precipWithPrev = addPrevPrecip(precipCol);
+// Dry-day rule: precipitation below the threshold on the day itself AND on
+// the previous day, in the summer months. Also used by SELF-TEST [A].
+function selectDryDays(precipCollection) {
+  return addPrevPrecip(precipCollection)
+    .filter(ee.Filter.lt('mean_precip', PRECIP_THRESHOLD))
+    .filter(ee.Filter.lt('prev_precip', PRECIP_THRESHOLD_PREV))
+    .filter(ee.Filter.calendarRange(SUMMER_START_MONTH, SUMMER_END_MONTH, 'month'));
+}
 
 // Identify dry days in summer months
-var dryDays = precipWithPrev
-  .filter(ee.Filter.lt('mean_precip', PRECIP_THRESHOLD))
-  .filter(ee.Filter.lt('prev_precip', PRECIP_THRESHOLD_PREV))
-  .filter(ee.Filter.calendarRange(SUMMER_START_MONTH, SUMMER_END_MONTH, 'month'));
+var dryDays = selectDryDays(precipCol);
+
+// SELF-TEST [A] (ADDED 2026-12-02): five synthetic days with precipitation
+// dry, WET, dry, dry, dry. With the previous-day rule, only day 4 and day 5
+// are dry (day 1 has no previous day; day 3 follows a wet day). A next-day
+// join, the error of the archived version, would return day 3 and day 4.
+if (SELF_TEST) {
+  var stWet = Math.max(PRECIP_THRESHOLD, PRECIP_THRESHOLD_PREV) * 10 + 1;
+  var stStart = ee.Date.fromYMD(2000, SUMMER_START_MONTH, 1);
+  var stRecord = ee.FeatureCollection([0, stWet, 0, 0, 0].map(function(v, i) {
+    return ee.Feature(null, {
+      mean_precip: v, day: i + 1,
+      'system:time_start': stStart.advance(i, 'day').millis()
+    });
+  }));
+  var stDry = selectDryDays(stRecord).aggregate_array('day').sort();
+  var stOk = stDry.equals(ee.List([4, 5]));
+  print('SELF-TEST [A] dry-day rule uses the previous day:', ee.String(
+    ee.Algorithms.If(stOk, 'PASS', 'FAIL (dry days found: ')).cat(ee.String(
+    ee.Algorithms.If(stOk, '', stDry.map(function(x) {
+      return ee.Number(x).format('%d');
+    }).join(', ').cat('; expected: 4, 5)')))));
+}
 
 // Build an OR-chained date filter for satellite collections
 var dryDateFilters = dryDays.toList(dryDays.size()).map(function(el) {
@@ -662,6 +784,26 @@ var ls = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
   .map(addLSTc)
   .filter(dryFilter);
 
+// ADDED (2026-12-02): count clear pixels inside the AOI and drop empty scenes.
+// A scene can pass the scene-level CLOUD_COVER filter but still have no clear
+// pixels over the AOI (e.g. clouds over the city, or a footprint that only
+// touches the AOI edge). For such a scene the NDVI percentiles in
+// addLocalEmissivity() are null and the whole collection fails.
+// The count uses the same NDVI definition as addLocalEmissivity().
+var lsChecked = ls.map(function(img) {
+  var ndvi = img.select(['SR_B4', 'SR_B5']).multiply(0.0000275).add(-0.2)
+    .normalizedDifference(['SR_B5', 'SR_B4']).rename('NDVI');
+  var n = ndvi.reduceRegion({
+    reducer: ee.Reducer.count(),
+    geometry: aoi, scale: 30, bestEffort: true, maxPixels: 1e13
+  }).get('NDVI');
+  return img.set('CLEAR_PIXELS_AOI', n);
+});
+var lsDropped = lsChecked.filter(ee.Filter.lt('CLEAR_PIXELS_AOI', MIN_CLEAR_PIXELS_AOI));
+ls = lsChecked.filter(ee.Filter.gte('CLEAR_PIXELS_AOI', MIN_CLEAR_PIXELS_AOI));
+print('Landsat scenes dropped (clear pixels in AOI < ' + MIN_CLEAR_PIXELS_AOI + '):',
+  lsDropped.aggregate_array('system:index'));
+
 // Sentinel-2 Level-2A, filtered to summer dry days
 var sentinel = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
   .filter(ee.Filter.calendarRange(SUMMER_START_MONTH, SUMMER_END_MONTH, 'month'))
@@ -680,6 +822,79 @@ var sentinel1 = ee.ImageCollection('COPERNICUS/S1_GRD')
   .filterBounds(aoi)
   .select(['VV', 'VH'])
   .filter(dryFilter);
+
+// SELF-TEST [B] (ADDED 2026-12-02): scene lists for the Warsaw settings.
+// Expected values of code v3.0.0: number of scenes per sensor and year
+// (Sentinel-1 before the every-second-scene subsampling) and the distinct
+// Landsat acquisition dates (UTC).
+var ST_WARSAW_SCENES =
+  USE_LOCAL_PRECIP &&
+  LOCAL_PRECIP_ASSET === 'projects/ee-abdurrahmanzaki20/assets/waw_precipitation' &&
+  PRECIP_THRESHOLD === 1 && PRECIP_THRESHOLD_PREV === 1 &&
+  SUMMER_START_MONTH === 6 && SUMMER_END_MONTH === 8 &&
+  CLOUD_COVER_MAX === 20 && CLOUD_BUFFER_M === 0 && MIN_CLEAR_PIXELS_AOI === 1;
+var ST_EXPECTED_SCENES = {
+  2021: {L8: 4, L9: 0, S2: 18, S1: 29, landsat: ['2021-06-10', '2021-06-17',
+    '2021-06-19', '2021-08-13']},
+  2022: {L8: 0, L9: 3, S2: 24, S1: 17, landsat: ['2022-06-05', '2022-07-14']},
+  2023: {L8: 3, L9: 4, S2: 24, S1: 12, landsat: ['2023-06-01', '2023-06-07',
+    '2023-06-08', '2023-07-09', '2023-07-10', '2023-08-12']},
+  2024: {L8: 4, L9: 6, S2: 26, S1: 19, landsat: ['2024-06-26', '2024-06-27',
+    '2024-08-13', '2024-08-14', '2024-08-28', '2024-08-29', '2024-08-30']},
+  2025: {L8: 5, L9: 3, S2: 35, S1: 50, landsat: ['2025-06-14', '2025-06-21',
+    '2025-06-30', '2025-08-09', '2025-08-15', '2025-08-16']}
+};
+// Expected test RMSE (°C, 3 decimals) and train/test sizes for SELF-TEST [C],
+// by ALGORITHM_INDEX_STRATEGY_model. The two other index strategies have
+// their own stored samples and splits, so only their RMSE is checked.
+var ST_EXPECTED_METRICS = {
+  RF_NATIVE_20M_Full: {
+    2021: {rmse: 2.179, nTrain: 4240, nTest: 1714},
+    2022: {rmse: 1.230, nTrain: 4240, nTest: 1776},
+    2023: {rmse: 1.267, nTrain: 4275, nTest: 1741},
+    2024: {rmse: 0.973, nTrain: 4204, nTest: 1812},
+    2025: {rmse: 1.072, nTrain: 4194, nTest: 1822}},
+  RF_NATIVE_20M_OpticalOnly: {
+    2021: {rmse: 2.278, nTrain: 4240, nTest: 1714},
+    2022: {rmse: 1.320, nTrain: 4240, nTest: 1776},
+    2023: {rmse: 1.322, nTrain: 4275, nTest: 1741},
+    2024: {rmse: 1.032, nTrain: 4204, nTest: 1812},
+    2025: {rmse: 1.165, nTrain: 4194, nTest: 1822}},
+  RF_BILINEAR_BAND_Full: {
+    2021: {rmse: 2.140}, 2022: {rmse: 1.212}, 2023: {rmse: 1.231},
+    2024: {rmse: 0.999}, 2025: {rmse: 1.153}},
+  RF_NEAREST_Full: {
+    2021: {rmse: 2.116}, 2022: {rmse: 1.185}, 2023: {rmse: 1.218},
+    2024: {rmse: 0.994}, 2025: {rmse: 1.117}}
+};
+
+if (SELF_TEST) {
+  YEARS.forEach(function(y) {
+    var e = ST_EXPECTED_SCENES[y];
+    if (!ST_WARSAW_SCENES || !e) {
+      print('SELF-TEST [B] scene lists ' + y + ': SKIPPED (not the Warsaw settings)');
+      return;
+    }
+    var yf = ee.Filter.calendarRange(y, y, 'year');
+    var lsY = ls.filter(yf);
+    var n8 = lsY.filter(ee.Filter.eq('SPACECRAFT_ID', 'LANDSAT_8')).size();
+    var n9 = lsY.filter(ee.Filter.eq('SPACECRAFT_ID', 'LANDSAT_9')).size();
+    var nS2 = sentinel.filter(yf).size();
+    var nS1 = sentinel1.filter(yf).size();
+    var dates = lsY.aggregate_array('system:time_start').map(function(t) {
+      return ee.Date(t).format('YYYY-MM-dd');
+    }).distinct().sort();
+    var ok = n8.eq(e.L8).and(n9.eq(e.L9)).and(nS2.eq(e.S2)).and(nS1.eq(e.S1))
+      .and(ee.Number(ee.Algorithms.If(dates.equals(ee.List(e.landsat)), 1, 0)));
+    var found = ee.String('L8 ').cat(n8.format('%d'))
+      .cat(', L9 ').cat(n9.format('%d'))
+      .cat(', S2 ').cat(nS2.format('%d'))
+      .cat(', S1 ').cat(nS1.format('%d'))
+      .cat(', Landsat dates ').cat(dates.join(' '));
+    print('SELF-TEST [B] scene lists ' + y + ':', ee.String(
+      ee.Algorithms.If(ok, 'PASS', 'FAIL')).cat(' (').cat(found).cat(')'));
+  });
+}
 
 // =============================================================================
 // >>>  SECTION 9: CLASSIFIER BUILDER & GRID SEARCH  <
@@ -887,6 +1102,13 @@ function runGridSearch(algorithm, trainData, testData, year) {
     });
     var metrics = evaluateModel(trained, testData);
 
+    // ADDED 2026-12-02: one print (one request) per combination, to stay under
+    // the interactive memory limit with many large RF models.
+    if (GRID_PRINT_EACH) {
+      print('GS ' + algorithm + ' ' + year + ' #' + idx + ' ' + combo.label + ':',
+        ee.Dictionary({rmse: metrics.rmse, mae: metrics.mae, r2: metrics.r2}));
+    }
+
     resultFeatures.push(ee.Feature(null, {
       combo_index: idx,
       label: combo.label,
@@ -895,6 +1117,8 @@ function runGridSearch(algorithm, trainData, testData, year) {
       r2: metrics.r2
     }));
   });
+
+  if (GRID_PRINT_EACH) return; // skip the combined table and charts (one large request)
 
   var resultFC = ee.FeatureCollection(resultFeatures);
 
@@ -1101,20 +1325,65 @@ function processSummerYear(year) {
     .reproject({crs: PROJ_CRS, scale: COARSE_SCALE})
     .updateMask(coarseLST.mask());
 
-  // Random sampling
-  var fullData = coarseLST.addBands(coarseCov).sample({
-    numPixels: NUM_PIXELS,
-    region: aoi,
-    scale: COARSE_SCALE,
-    geometries: true,
-    seed: SEED,
-    tileScale: 16
-  });
+  // ADDED 2026-12-02: optional saved 300 m predictor stack (see COARSE_COV_MODE).
+  // Splits the heavy residual export into two lighter tasks.
+  if (COARSE_COV_MODE === 'EXPORT') {
+    Export.image.toAsset({
+      image: coarseCov.toFloat(),
+      description: coarseCovAssetId(year).split('/').pop(),
+      assetId: coarseCovAssetId(year),
+      region: aoi,
+      crs: PROJ_CRS,
+      crsTransform: [COARSE_SCALE, 0, 0, 0, -COARSE_SCALE, 0],
+      maxPixels: 1e13,
+      shardSize: RESIDUAL_SHARD_SIZE
+    });
+  } else if (COARSE_COV_MODE === 'FROZEN' && COARSE_COV_FROZEN_YEARS.indexOf(year) >= 0) {
+    coarseCov = ee.Image(coarseCovAssetId(year)).select(COVARIATES);
+  }
+
+  // Random sampling (CHANGED 2026-12-02: frozen sample, see SAMPLE_MODE)
+  var fullData;
+  if (SAMPLE_MODE === 'FROZEN') {
+    fullData = ee.FeatureCollection(sampleAssetId(year));
+  } else {
+    fullData = coarseLST.addBands(coarseCov).sample({
+      numPixels: NUM_PIXELS,
+      region: aoi,
+      scale: COARSE_SCALE,
+      geometries: true,
+      seed: SEED,
+      tileScale: 16
+    });
+    // Stable pixel key from projected coordinates (metres): the random
+    // columns depend on this key instead of on the row ID.
+    fullData = fullData.map(function(f) {
+      var xy = f.geometry().transform(PROJ_CRS, 1).coordinates();
+      return f.set('pix_key', ee.Number(xy.get(0)).round().multiply(1e7)
+        .add(ee.Number(xy.get(1)).round()));
+    })
+      .randomColumn({columnName: 'random', seed: SEED, rowKeys: ['pix_key']})
+      .randomColumn({columnName: 'random_sub', seed: SEED + 1, rowKeys: ['pix_key']});
+    if (SAMPLE_MODE === 'EXPORT') {
+      if (ABLATION_OPTICAL_ONLY) {
+        print('SAMPLE_MODE = EXPORT skipped: set ABLATION_OPTICAL_ONLY = false, ' +
+          'so the saved sample holds all predictors.');
+      } else {
+        var sampleName = 'lst_sample_' + INDEX_STRATEGY + '_' + COARSE_SCALE + 'm_' + year;
+        Export.table.toAsset({
+          collection: fullData,
+          description: sampleName,
+          assetId: sampleAssetId(year)
+        });
+      }
+    }
+  }
+  // Fixed row order for training and evaluation
+  fullData = fullData.sort('pix_key');
 
   // 70/30 split
-  var fullDataWithRandom = fullData.randomColumn('random', SEED);
-  var trainData = fullDataWithRandom.filter(ee.Filter.lt('random', 0.7));
-  var testData  = fullDataWithRandom.filter(ee.Filter.gte('random', 0.7));
+  var trainData = fullData.filter(ee.Filter.lt('random', 0.7));
+  var testData  = fullData.filter(ee.Filter.gte('random', 0.7));
 
   if (PRINT_MODEL_STATS) {
     print('Sample sizes - ' + year + ' - train / test:', trainData.size(), testData.size());
@@ -1209,6 +1478,56 @@ function processSummerYear(year) {
   var predictedCoarse = coarseCov.classify(classifier, 'LST_C_DS');
   var residualCoarse = coarseLST.subtract(predictedCoarse).rename('RESIDUAL');
 
+  // ADDED 2026-12-02: the frozen sample holds every valid 300 m pixel
+  // (NUM_PIXELS > pixels in the AOI), so the residual can be built from it
+  // without recomputing the 300 m predictor stack (much less memory).
+  var residualFromSample = fullData
+    .classify(classifier, 'PRED')
+    .map(function(f) {
+      return f.set('RESIDUAL', ee.Number(f.get('LST_C')).subtract(f.get('PRED')));
+    })
+    .reduceToImage({properties: ['RESIDUAL'], reducer: ee.Reducer.first()})
+    .reproject({crs: PROJ_CRS, crsTransform: [COARSE_SCALE, 0, 0, 0, -COARSE_SCALE, 0]})
+    .rename('RESIDUAL');
+  if (RESIDUAL_CHECK_YEAR === year) {
+    var chk = residualFromSample.subtract(ee.Image(residualAssetId(year))).abs().rename('d')
+      .addBands(residualFromSample.mask().rename('n_sample'))
+      .addBands(ee.Image(residualAssetId(year)).mask().rename('n_asset'));
+    print('RESIDUAL CHECK sample-vs-asset ' + year + ':', chk.reduceRegion({
+      reducer: ee.Reducer.max().combine(ee.Reducer.sum(), '', true),
+      geometry: aoi, crs: PROJ_CRS,
+      crsTransform: [COARSE_SCALE, 0, 0, 0, -COARSE_SCALE, 0], maxPixels: 1e9}));
+  }
+
+  // CHANGED 2026-12-02: frozen residual layer, see RESIDUAL_MODE
+  if (RESIDUAL_MODE === 'EXPORT_FROM_SAMPLE') {
+    Export.image.toAsset({
+      image: residualFromSample.toFloat(),
+      description: residualAssetId(year).split('/').pop(),
+      assetId: residualAssetId(year),
+      region: aoi,
+      crs: PROJ_CRS,
+      crsTransform: [COARSE_SCALE, 0, 0, 0, -COARSE_SCALE, 0],
+      maxPixels: 1e13
+    });
+  } else if (RESIDUAL_MODE === 'EXPORT') {
+    var residualName = residualAssetId(year).split('/').pop();
+    Export.image.toAsset({
+      image: residualCoarse.toFloat(),
+      description: residualName,
+      assetId: residualAssetId(year),
+      region: aoi,
+      crs: PROJ_CRS,
+      crsTransform: [COARSE_SCALE, 0, 0, 0, -COARSE_SCALE, 0], // same grid as reproject()
+      maxPixels: 1e13,
+      // Smaller shards lower memory per tile. 2021-2024 assets were exported with the
+      // default (256); 2025 failed "out of memory" and was re-exported with 32.
+      shardSize: RESIDUAL_SHARD_SIZE
+    });
+  } else if (RESIDUAL_MODE === 'FROZEN') {
+    residualCoarse = ee.Image(residualAssetId(year)).rename('RESIDUAL');
+  }
+
   var residualFine = residualCoarse
     .resample('bilinear')
     .reproject({crs: PROJ_CRS, scale: FINE_SCALE})
@@ -1264,6 +1583,84 @@ function processSummerYear(year) {
     print(ALGORITHM + ' train RMSE - ' + year + ':', metricsTrain.rmse);
     print(ALGORITHM + ' ΔRMSE (test - train) - ' + year + ':',
       metrics.rmse.subtract(metricsTrain.rmse));
+  }
+
+  // SELF-TEST [C] (ADDED 2026-12-02): sample size and test RMSE against the
+  // expected values of code v3.0.0 (frozen samples, Warsaw).
+  if (SELF_TEST) {
+    var stKey = ALGORITHM + '_' + INDEX_STRATEGY + '_' +
+      (ABLATION_OPTICAL_ONLY ? 'OpticalOnly' : 'Full');
+    var stExp = (ST_EXPECTED_METRICS[stKey] || {})[year];
+    var stPublished = SAMPLE_MODE === 'FROZEN' &&
+      SAMPLE_ASSET_ROOT === 'projects/ee-abdurrahmanzaki20/assets/' &&
+      SEED === 0 && COARSE_SCALE === 300 && RF_NUMBER_OF_TREES === 500 &&
+      RF_VARIABLES_PER_SPLIT === (ABLATION_OPTICAL_ONLY ? 3 : 6) &&
+      RF_MIN_LEAF_POPULATION === 1 && RF_BAG_FRACTION === 0.5 &&
+      RF_MAX_NODES === null;
+    if (!stExp || !stPublished) {
+      print('SELF-TEST [C] ' + stKey + ' ' + year +
+        ': SKIPPED (settings differ from the published run)');
+    } else {
+      var stRmse = metrics.rmse;
+      var stOk = stRmse.subtract(stExp.rmse).abs().lte(0.0006);
+      var stText = ee.String('test RMSE ').cat(stRmse.format('%.4f'))
+        .cat(' (expected ').cat(ee.Number(stExp.rmse).format('%.3f')).cat(')');
+      if (stExp.nTrain) {
+        stOk = stOk.and(trainData.size().eq(stExp.nTrain))
+          .and(testData.size().eq(stExp.nTest));
+        stText = stText.cat(', train/test ').cat(trainData.size().format('%d'))
+          .cat('/').cat(testData.size().format('%d'))
+          .cat(' (expected ' + stExp.nTrain + '/' + stExp.nTest + ')');
+      }
+      print('SELF-TEST [C] ' + stKey + ' ' + year + ':', ee.String(
+        ee.Algorithms.If(stOk, 'PASS', 'FAIL')).cat(' - ').cat(stText));
+    }
+  }
+
+  // --- 10.12: Repeated 70/30 splits (ADDED 2026-12-02) ---
+  // One split is one random draw: the test RMSE of a single year can move by
+  // several tenths of a degree with the split alone. The same frozen sample is
+  // split N_SPLITS times (split seed 0 .. N_SPLITS-1, keyed on pix_key, so each
+  // split is reproducible for the same stored table; note added 2026-12-02:
+  // randomColumn() values also depend on the input table, so the same seed
+  // gives a different split on another stored table, for example the sample
+  // of another index strategy), a new model is trained on each training part, and
+  // the mean and standard deviation (SD) of the metrics are printed.
+  // The RF seed stays fixed (SEED); only the split changes.
+  if (PRINT_REPEATED_SPLITS) {
+    var splitRows = [];
+    for (var s = 0; s < N_SPLITS; s++) {
+      var splitData = fullData.randomColumn({
+        columnName: 'random_split', seed: s, rowKeys: ['pix_key']
+      });
+      var trS = splitData.filter(ee.Filter.lt('random_split', 0.7));
+      var teS = splitData.filter(ee.Filter.gte('random_split', 0.7));
+      var clfS = buildClassifier(ALGORITHM).train({
+        features: trS, classProperty: 'LST_C', inputProperties: COVARIATES
+      });
+      var mTe = evaluateModel(clfS, teS);
+      var mTr = evaluateModel(clfS, trS);
+      splitRows.push(ee.Feature(null, {
+        split_seed: s,
+        rmse_test: mTe.rmse, mae_test: mTe.mae, r2_test: mTe.r2,
+        rmse_train: mTr.rmse, d_rmse: mTe.rmse.subtract(mTr.rmse)
+      }));
+    }
+    // One print per split: ten models in one request exceed the interactive
+    // memory limit. Mean and SD are taken over the printed values (or over the
+    // exported CSV, which runs as a batch task with more memory).
+    splitRows.forEach(function(row, k) {
+      print(ALGORITHM + ' split ' + k + ' - ' + year + ':', row.toDictionary());
+    });
+    if (EXPORT_SPLITS_TO_DRIVE) {
+      var splitName = 'RepeatedSplits_' + ALGORITHM + '_' + INDEX_STRATEGY + '_' +
+        COARSE_SCALE + 'm_' + (ABLATION_OPTICAL_ONLY ? 'OpticalOnly' : 'Full') + '_' + year;
+      Export.table.toDrive({
+        collection: ee.FeatureCollection(splitRows),
+        description: splitName, folder: 'LST_Downscaling',
+        fileNamePrefix: splitName, fileFormat: 'CSV'
+      });
+    }
   }
 }
 

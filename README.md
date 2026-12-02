@@ -1,6 +1,14 @@
 # Landsat LST Downscaling to 10m Resolution
 ## Overview
 
+> **Version 3.0.0 (2 December 2026) corrects an error in the code archived with the paper (v2.0.0).**
+> In v2.0.0, the dry-day filter joined each acquisition day with the precipitation of the **next** day
+> instead of the **previous** day (`advance(-1, 'day')` instead of `advance(1, 'day')`). This changed the
+> scene lists in every year, and therefore all results. Version 3.0.0 fixes this, drops Landsat scenes with
+> no clear pixel in the study area, and stores the training sample and the 300 m residual as fixed assets,
+> so that runs are exactly repeatable. The values reported in the published paper were produced with v2.0.0,
+> so version 3.0.0 gives different values. Use version 3.0.0 for new work. The author apologizes for this error.
+
 This repository contains a Google Earth Engine (GEE) framework for downscaling Landsat 8/9 Land Surface Temperature (LST) from 30 m to 10 m spatial resolution using machine learning and multi-source satellite data.
 
 **Key Features:**
@@ -30,6 +38,12 @@ All satellite data are freely accessible through Google Earth Engine:
 | Sentinel-2 Level-2A | `COPERNICUS/S2_SR_HARMONIZED` | 10-20 m |
 | Sentinel-1 GRD | `COPERNICUS/S1_GRD` | 10 m |
 | ERA5-Land (optional) | `ECMWF/ERA5_LAND/HOURLY` | ~11 km |
+
+Precipitation for the Warsaw case study (dry-day filter) is a public GEE table asset,
+`projects/ee-abdurrahmanzaki20/assets/waw_precipitation`: daily totals (00-24 UTC) from the
+Warszawa-Okęcie synoptic station. Source of data: Institute of Meteorology and Water Management -
+National Research Institute (IMGW-PIB), https://danepubliczne.imgw.pl. The IMGW-PIB data were processed
+(6-hour totals summed to daily totals).
 
 ## Quick Start
 
@@ -97,11 +111,11 @@ Training Data (300m) <----- Sentinel-2 Indices (10m, strategy-dependent)
 ### Key Steps
 
 1. **LST Retrieval:** Custom emissivity-corrected LST using NDVI-based two-endmember mixing model (e_vegetation = 0.982, e_soil = 0.971, e_water = 0.99). Standard Collection 2 LST is also computed for comparison.
-2. **Dry-Day Filtering:** Removes scenes with precipitation exceeding the threshold on the current and previous day (default: 1 mm/day each, adjustable).
+2. **Dry-Day Filtering:** Keeps a scene only when daily precipitation was below the threshold on the acquisition day **and** on the previous day (default: 1 mm/day each, adjustable). Landsat scenes with no clear pixel inside the study area are also dropped (`MIN_CLEAR_PIXELS_AOI`).
 3. **Predictor Variables:**
    - **Sentinel-2:** NDVI, NDBI, BSI, MNDWI, Albedo (5 predictors)
    - **Sentinel-1:** VV, VH, VV/VH ratio (3 predictors, optional via ablation toggle)
-4. **Model Training:** Coarse resolution (300 m) using a 70/30 train-test split.
+4. **Model Training:** Coarse resolution (300 m) using a 70/30 train-test split. The sample and its split column are stored once as a table asset, with a pixel key from the projected coordinates (see *Reproducing the published results*).
 5. **Downscaling:** Prediction at fine resolution (10 m) followed by bilinear residual correction to preserve coarse-scale thermal consistency.
 
 ## SAR Ablation Test
@@ -148,6 +162,60 @@ var INDEX_STRATEGY = 'NATIVE_20M'; // Recommended
 ```
 
 The chosen strategy is included in the export filename for reproducibility (e.g., `Downscaled_LST_RF_NATIVE_20M_Full_Summer_2023.tif`).
+
+## Reproducing the published results
+
+Earth Engine does not guarantee a fixed row order for `image.sample()`, so a live sample and split can give
+different test metrics from the same code. Version 3.0.0 therefore reads a stored sample and a stored
+300 m residual:
+
+```javascript
+var SAMPLE_MODE   = 'FROZEN';  // 'EXPORT' = draw and save the sample; 'LIVE' = not saved (not reproducible)
+var RESIDUAL_MODE = 'FROZEN';  // 'EXPORT' or 'EXPORT_FROM_SAMPLE' = save the 300 m residual; 'LIVE' = not saved
+var COARSE_COV_MODE = 'LIVE';  // only needed if a residual export runs out of memory
+var SAMPLE_ASSET_ROOT = 'projects/ee-abdurrahmanzaki20/assets/';
+var PRINT_REPEATED_SPLITS = false; // true = 10 extra 70/30 splits per year (mean and SD of the metrics)
+```
+
+Assets used for the corrected Warsaw results (one per year, 2021-2025):
+
+| Asset | Content |
+|---|---|
+| `lst_sample_NATIVE_20M_300m_<year>` | Training/test sample (main results) |
+| `lst_sample_BILINEAR_BAND_300m_<year>`, `lst_sample_NEAREST_300m_<year>` | Samples for the index-strategy comparison |
+| `lst_residual_RF_NATIVE_20M_300m_Full_<year>` | Stored 300 m residual for the 10 m maps |
+
+If these assets cannot be read from your account, contact the author, or rebuild them with
+`SAMPLE_MODE = 'EXPORT'` and `RESIDUAL_MODE = 'EXPORT_FROM_SAMPLE'` after setting `SAMPLE_ASSET_ROOT`
+to your own project. **For a new study area**, set `SAMPLE_ASSET_ROOT` to your project, run once with
+`SAMPLE_MODE = 'EXPORT'` (and run the export tasks), then switch to `'FROZEN'`; or use `'LIVE'` for quick tests.
+
+Each stored sample keeps its own split columns (`random`, `random_sub`). The three index-strategy samples
+contain the same pixels and the same LST values, but their splits are drawn separately, because Earth
+Engine's `randomColumn()` values depend on the input table and not only on `pix_key`.
+
+## Automatic self-test
+
+`SELF_TEST = true` (the default) adds PASS or FAIL lines to the Console. The checks do not change any result.
+
+| Check | What it tests | When it runs |
+|---|---|---|
+| [A] Dry-day rule | Five synthetic days (dry, wet, dry, dry, dry). Only days 4 and 5 may pass the previous-day rule. A next-day join (the error in v2.0.0) returns days 3 and 4 and prints FAIL. | Always, for any study area |
+| [B] Scene lists | Number of Landsat 8, Landsat 9, Sentinel-2 and Sentinel-1 scenes per year and the Landsat acquisition dates, against the values of v3.0.0 | Warsaw settings only |
+| [C] Model results | Train/test sizes and test RMSE per year (tolerance 0.0006 °C), for the full model, the optical-only model and the three index strategies | Published settings only (frozen samples, RF 500 trees); otherwise SKIPPED |
+
+Expected Console output with the default settings (2021 shown; one line per year):
+
+```
+SELF-TEST [A] dry-day rule uses the previous day: PASS
+SELF-TEST [B] scene lists 2021: PASS (L8 4, L9 0, S2 18, S1 29, Landsat dates 2021-06-10 2021-06-17 2021-06-19 2021-08-13)
+SELF-TEST [C] RF_NATIVE_20M_Full 2021: PASS - test RMSE 2.1791 (expected 2.179), train/test 4240/1714 (expected 4240/1714)
+```
+
+[A] and [B] guard the scene selection. [C] guards the model stage. Because [C] reads the stored samples, it
+does not detect a change in the scene selection; [A] and [B] do. With the v2.0.0 error put back into the
+code on purpose, [A] and [B] print FAIL (for example, 2023 then contains the Landsat dates 2023-07-18
+and 2023-08-20, and 17 instead of 12 Sentinel-1 scenes).
 
 ## Hyperparameter Tuning
 
@@ -220,6 +288,8 @@ var USE_LOCAL_PRECIP = false;
 var USE_LOCAL_PRECIP = true;
 var LOCAL_PRECIP_ASSET = 'projects/[your_project]/assets/[precipitation_data]';
 ```
+
+The Warsaw asset (`waw_precipitation`, IMGW-PIB station data, see *Input Data*) is public and is the default.
 
 Required format for local data (FeatureCollection):
 - `date` (string: `'YYYY-MM-dd'`)
@@ -339,7 +409,25 @@ var NUM_PIXELS = 20000;     // Reduce from default 40,000
 - Ensure study area is under ~10,000 km2 per export task
 - Confirm `PROJ_CRS` is printed correctly as a string in the console
 
+## Citation
+
+Zaki, A. (2026). Downscaling Landsat LST to 10 m in Google Earth Engine: assessing SAR contribution and reducing spatial artifacts using Sentinel-1 and Sentinel-2 in Warsaw. Advances in Space Research, 78(5), 4183-4200. https://doi.org/10.1016/j.asr.2026.07.004
+
+Code archive (all versions): https://doi.org/10.5281/zenodo.20467458
+
 ## Changelog
+
+### v3.0.0 (2 December 2026) - Correction after publication
+- **Bug fix (dry-day filter):** precipitation records are now shifted with `advance(1, 'day')`, so each acquisition day is checked against the previous day, as described in the paper. v2.0.0 used `advance(-1, 'day')` (next day).
+- **Empty-scene filter:** Landsat scenes with fewer than `MIN_CLEAR_PIXELS_AOI` clear pixels in the study area are dropped (one Landsat 9 scene in 2022, LC09_189023_20220612).
+- **Frozen sample:** `SAMPLE_MODE` (`EXPORT` / `FROZEN` / `LIVE`); pixel key `pix_key` from projected coordinates; split columns `random` and `random_sub` keyed to `pix_key`.
+- **Frozen residual:** `RESIDUAL_MODE` (`EXPORT` / `EXPORT_FROM_SAMPLE` / `FROZEN` / `LIVE`), exported on the fixed 300 m grid. Two identical exports of the 2022 10 m map are now bit-identical.
+- **Optional:** `COARSE_COV_MODE` (stored 300 m predictor stack), `PRINT_REPEATED_SPLITS` / `N_SPLITS` (repeated 70/30 splits), `GRID_PRINT_EACH` (one print per grid-search combination).
+- **Self-test:** `SELF_TEST = true` (default) prints PASS or FAIL lines in the Console: [A] the dry-day rule on a synthetic five-day record, [B] the Warsaw scene lists, [C] the Warsaw sample sizes and test RMSE (see *Automatic self-test*).
+- **Bug fix (ERA5-Land option, not used for the Warsaw results):** with `USE_LOCAL_PRECIP = false`, the daily total is now the accumulated `total_precipitation` at 00 UTC of the next day. Earlier versions summed the 24 accumulated hourly values, which overstated daily precipitation several-fold (1.7 mm instead of 0.4 mm over Warsaw on 10 July 2024).
+- **Comments:** a day whose previous day is missing from the precipitation record is dropped by the join and never counts as dry (the comment said it defaulted to 0). `randomColumn()` values depend on the input table, so each stored sample has its own split.
+- All results reported in the paper (produced with v2.0.0) change with this version. Hyperparameters are unchanged (RF, 500 trees, 6 variables per split).
+
 
 ### v2.0.0 (March 2026) - Revised manuscript version
 - Added SAR ablation test (`ABLATION_OPTICAL_ONLY` toggle) to compare optical+SAR vs. optical-only model performance
